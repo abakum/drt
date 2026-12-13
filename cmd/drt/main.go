@@ -320,7 +320,50 @@ end tell
 	// log.Println("paths", paths)
 	// log.Println("dirs", dirs)
 
+	convert := func(tags Tags) {
+		delete(tags, "==")
+		for _, file := range mapKeys("*", false) {
+			att, _ := sourcesL(file)
+			if att == nil || Ext(file) == dotCSV {
+				continue
+			}
+			dir, base := filepath.Dir(file), filepath.Base(file)
+			a, probes, audioOnly := probe(dir, base, false)
+			att.audio = a
+			if len(tags) > 0 {
+				swrpp(file, att, tags)
+			}
+			if audioOnly {
+				waveVideo(file, a)
+			}
+			if len(probes) == 0 {
+				continue
+			}
+			if !slices.Contains(probes, "format_name=mpegts") {
+				att.tags.timeLine(att.album, dir, file, a, "", probes...)
+				continue
+			}
+			mov := file + dotMOV
+			if f, err := open(mov); err == nil {
+				f.Close()
+			} else {
+				args := []string{"-hide_banner", "-v", "error", "-i", base, "-c", "copy", mov}
+				rc, err := run(ctx, os.Stdout, ffmpeg, dir, args...)
+				if err != nil || rc != 0 {
+					log.Println("Не удалось создать файл", mov, err, "код завершения", rc)
+					continue
+				}
+				log.Println(file, "~>", mov)
+			}
+			sources.Store(mov, att)
+			sources.Delete(file)
+			probe(dir, filepath.Base(mov), false)
+		}
+	}
+
 	loop := func() {
+		cliTags := newTags(etc...)
+		_, cliConvert := cliTags["=="]
 		for _, file := range mapKeys("*", false) {
 			// Только источники
 			att, _ := sourcesL(file)
@@ -337,14 +380,19 @@ end tell
 
 			att.album = album
 			att.title = title
-			att.audio, _ = probe(filepath.Dir(file), filepath.Base(file), false)
+			if !cliConvert {
+				att.audio, _, _ = probe(filepath.Dir(file), filepath.Base(file), false)
+			}
 			swrpp(file, att, nil)
 
-			if argsTags {
+			if argsTags && !cliConvert {
 				att.tags.set("Меняю", newTags(etc...))
 				att.tags.write(file)
 				readTags(file).print(2, file, false)
 			}
+		}
+		if cliConvert {
+			convert(cliTags)
 		}
 		if argsTags || len(etc) > 0 || dash {
 			// drt file tag=
@@ -621,7 +669,7 @@ end tell
 				if s == "" {
 					break
 				}
-				if !strings.Contains(s, `"`) && !strings.Contains(s, `'`) && !darwin {
+				if s == "==" || (!strings.Contains(s, `"`) && !strings.Contains(s, `'`) && !darwin) {
 					// tags
 					etc = append(etc, s)
 					continue
@@ -663,9 +711,7 @@ end tell
 					f, err := open(file)
 					if err == nil {
 						f.Close()
-						switch Ext(file) {
-						case dotCSV, dotMOV, dotMP4, dotFLAC, dotMP3:
-						default:
+						if !slices.Contains(dots, Ext(file)) && !CanRead(file) {
 							continue
 						}
 
@@ -678,7 +724,7 @@ end tell
 								drCSV(album, out, file)
 								doCSV(file)
 							} else {
-								att.audio, _ = probe(filepath.Dir(file), filepath.Base(file), false)
+								att.audio, _, _ = probe(filepath.Dir(file), filepath.Base(file), false)
 								swrpp(file, att, nil)
 								printHT("*")
 							}
@@ -704,47 +750,7 @@ end tell
 			// Закончил ввод тэгов
 			tags := newTags(etc...)
 			if _, ok := tags["=="]; ok {
-				delete(tags, "==")
-				for _, file := range mapKeys("*", false) {
-					att, _ := sourcesL(file)
-					if att == nil {
-						continue
-					}
-
-					a, probes := probe(filepath.Dir(file), filepath.Base(file), false)
-					att.audio = a
-					swrpp(file, att, tags)
-					// добавляет в sources
-					if slices.Contains(probes, "format_name=mpegts") {
-						mov := file + dotMOV
-						if f, err := open(mov); err == nil {
-							f.Close()
-							sources.Store(mov, att)
-							sources.Delete(file)
-							file = mov
-							probe(filepath.Dir(file), filepath.Base(file), false)
-						} else {
-							args := []string{
-								"-hide_banner",
-								"-v", "error",
-								"-i", filepath.Base(file),
-								"-c", "copy", mov,
-							}
-							rs, err := run(ctx, os.Stdout, "ffmpeg", filepath.Dir(file), args...)
-							if err == nil && rs == 0 {
-								log.Println(file, "~>", mov)
-								sources.Store(mov, att)
-								sources.Delete(file)
-								file = mov
-								probe(filepath.Dir(file), filepath.Base(file), false)
-							} else {
-								log.Println("Не удалось создать файл", mov, err, "код завершения", rs)
-							}
-						}
-					} else {
-						att.tags.timeLine(att.album, filepath.Dir(file), file, a, "", probes...)
-					}
-				}
+				convert(tags)
 			}
 			if lenM(&sources)+len(dirs) == 0 {
 				// help
@@ -835,6 +841,11 @@ func mapKeys(parent string, out ...bool) (keys []string) {
 			if Ext(key) == e {
 				keys = append(keys, key)
 			}
+		}
+	}
+	for _, key := range all {
+		if !slices.Contains(dots, Ext(key)) && CanRead(key) {
+			keys = append(keys, key)
 		}
 	}
 
@@ -1052,7 +1063,7 @@ func drCSV(album, out, fileCSV string) {
 		// 		row.print("Audio Codec"))
 
 		// } else {
-		// 	_, probes := probe(in, fileName, true)
+		// 	_, probes, _ := probe(in, fileName, true)
 		// 	log.Println(probes,
 		// 		row.print("Resolution"),
 		// 		row.print("Frame Rate"),

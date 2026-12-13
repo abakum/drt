@@ -58,6 +58,9 @@ func run(ctx context.Context, writer io.Writer, bin, root string, args ...string
 			cmd.Stdout = writer
 			cmd.Stderr = os.Stderr
 			err = cmd.Run()
+			if cmd.ProcessState == nil {
+				return 1, err
+			}
 			return uint32(cmd.ProcessState.ExitCode()), err
 		}
 	}
@@ -94,7 +97,7 @@ func run(ctx context.Context, writer io.Writer, bin, root string, args ...string
 	return
 }
 
-func probe(dir, base string, video bool) (audio string, lines []string) {
+func probe(dir, base string, video bool) (audio string, lines []string, audioOnly bool) {
 	log.Println(filepath.Join(dir, base))
 	args := []string{
 		"-hide_banner",
@@ -107,11 +110,11 @@ func probe(dir, base string, video bool) (audio string, lines []string) {
 	}
 	args = append(args,
 		"-show_entries", "format=format_name",
-		"-show_entries", "stream=codec_name,bit_rate,sample_fmt,width,height,r_frame_rate,profile,level",
+		"-show_entries", "stream=codec_name,codec_type,bit_rate,sample_fmt,width,height,r_frame_rate,profile,level:stream_disposition=attached_pic",
 	)
 	args = append(args,
 		"-of", "default=noprint_wrappers=1",
-		base,
+		"./"+base,
 	)
 	var spy bytes.Buffer
 
@@ -121,9 +124,31 @@ func probe(dir, base string, video bool) (audio string, lines []string) {
 		return
 	}
 	br := "bit_rate="
-	i := 1
+	var streamCodec string
+	var videos, covers int
 	has := make(map[string]bool)
 	for _, field := range strings.Fields(spy.String()) {
+		switch field {
+		case "codec_type=audio":
+			if audio == "" {
+				audio = streamCodec
+			}
+			continue
+		case "codec_type=video":
+			videos++
+			if video {
+				audio = streamCodec
+			}
+			continue
+		case "DISPOSITION:attached_pic=1":
+			covers++
+			continue
+		case "DISPOSITION:attached_pic=0":
+			continue
+		}
+		if codec, ok := strings.CutPrefix(field, "codec_name="); ok {
+			streamCodec = codec
+		}
 		if has[field] {
 			continue
 		}
@@ -135,20 +160,6 @@ func probe(dir, base string, video bool) (audio string, lines []string) {
 			continue
 		case strings.Contains(field, "=unknown"):
 			continue
-		case strings.HasPrefix(field, "codec_name="):
-			switch i {
-			case 1:
-				//Видео
-				audio = strings.Split(field, "=")[1]
-			case 2:
-				//Аудио
-				audio = strings.Split(field, "=")[1]
-			default:
-				if !strings.HasPrefix(field, "format_name=") {
-					continue
-				}
-			}
-			i++
 		case strings.HasPrefix(field, br):
 			val := strings.TrimPrefix(field, br)
 			if i, err := strconv.Atoi(val); err == nil {
@@ -157,7 +168,44 @@ func probe(dir, base string, video bool) (audio string, lines []string) {
 		}
 		lines = append(lines, field)
 	}
+	audioOnly = !video && audio != "" && videos == covers
 	lines = append(lines, probeA(filepath.Join(dir, base), true)...)
 	fmt.Println(lines)
 	return
+}
+
+func waveVideo(file, audio string) {
+	dir, base := filepath.Dir(file), filepath.Base(file)
+	out := file + dotMP4
+	tmp, err := os.CreateTemp(dir, ".drt-wave-*"+dotMP4)
+	if err != nil {
+		log.Println("Не удалось создать файл", out, err)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Close(); err != nil {
+		log.Println("Не удалось создать файл", out, err)
+		return
+	}
+	codec := "alac"
+	switch audio {
+	case "mp3", "aac", "alac":
+		codec = "copy"
+	}
+	args := []string{
+		"-hide_banner", "-v", "error", "-nostdin", "-y", "-i", "./" + base,
+		"-filter_complex", "[0:a:0]showwaves=mode=point:rate=10:size=640x120[v]",
+		"-map", "[v]", "-map", "0:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "10",
+		"-c:a", codec, "-movflags", "+faststart", filepath.Base(tmp.Name()),
+	}
+	rc, err := run(ctx, os.Stdout, ffmpeg, dir, args...)
+	if err != nil || rc != 0 {
+		log.Println("Не удалось создать файл", out, err, "код завершения", rc)
+		return
+	}
+	if err := os.Rename(tmp.Name(), out); err != nil {
+		log.Println("Не удалось создать файл", out, err)
+		return
+	}
+	log.Println(file, "~>", out)
 }

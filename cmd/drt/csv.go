@@ -105,7 +105,7 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) {
 	e := Ext(resName)
 	timeline := fileCSV != ""
 	if timeline {
-		a, probes = probe(in, base, false)
+		a, probes, _ = probe(in, base, false)
 	}
 	pcm := false
 	xlac := false
@@ -189,8 +189,10 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) {
 		t.print(2, title+dotCSV, false)
 	}
 	t.parse(album, title)
-	if argsTags {
-		t.set("Из командной строки", newTags(etc...))
+	if timeline && argsTags {
+		tags := newTags(etc...)
+		delete(tags, "==")
+		t.set("Из командной строки", tags)
 	}
 	for i, file := range outs {
 		f, err := open(file)
@@ -203,7 +205,7 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) {
 			att.title = title
 			att.out = i > 0
 			if i > 0 {
-				att.audio, _ = probe(filepath.Dir(file), filepath.Base(file), false)
+				att.audio, _, _ = probe(filepath.Dir(file), filepath.Base(file), false)
 			} else {
 				att.audio = a
 			}
