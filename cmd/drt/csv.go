@@ -53,7 +53,7 @@ func isFirstAfterSecond(first, second string) bool {
 	return false
 }
 
-func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) {
+func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) []string {
 	res, err := open(title)
 	if err == nil {
 		// Не csv
@@ -93,7 +93,7 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) {
 		if err != nil {
 			log.Println("Жду появления", p(".*"))
 			futures.Store(p(""), fileCSV)
-			return
+			return nil
 		} else {
 			futures.Delete(p(""))
 		}
@@ -223,4 +223,5 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) {
 
 		}
 	}
+	return outs[1:]
 }

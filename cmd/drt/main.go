@@ -333,14 +333,28 @@ end tell
 			if len(tags) > 0 {
 				swrpp(file, att, tags)
 			}
-			if audioOnly {
-				waveVideo(file, a)
-			}
 			if len(probes) == 0 {
 				continue
 			}
 			if !slices.Contains(probes, "format_name=mpegts") {
-				att.tags.timeLine(att.album, dir, file, a, "", probes...)
+				outs := att.tags.timeLine(att.album, dir, file, a, "", probes...)
+				if audioOnly {
+					if pic, ok := spectrumPic(file); ok {
+						spectrumVideo(file, a, pic)
+						spectrumCover(file, pic)
+					}
+				}
+				for _, out := range outs {
+					if ext := Ext(out); ext != dotFLAC && ext != dotMP3 {
+						continue
+					}
+					if f, err := open(out); err == nil {
+						f.Close()
+						if pic, ok := spectrumPic(out); ok {
+							spectrumCover(out, pic)
+						}
+					}
+				}
 				continue
 			}
 			mov := file + dotMOV

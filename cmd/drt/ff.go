@@ -174,38 +174,82 @@ func probe(dir, base string, video bool) (audio string, lines []string, audioOnl
 	return
 }
 
-func waveVideo(file, audio string) {
-	dir, base := filepath.Dir(file), filepath.Base(file)
-	out := file + dotMP4
-	tmp, err := os.CreateTemp(dir, ".drt-wave-*"+dotMP4)
+func renderMedia(file string, replace bool, args ...string) bool {
+	dir := filepath.Dir(file)
+	tmp, err := os.CreateTemp(dir, ".drt-media-*"+Ext(file))
 	if err != nil {
-		log.Println("Не удалось создать файл", out, err)
-		return
+		log.Println("Не удалось создать файл", file, err)
+		return false
 	}
 	defer os.Remove(tmp.Name())
 	if err := tmp.Close(); err != nil {
-		log.Println("Не удалось создать файл", out, err)
+		log.Println("Не удалось создать файл", file, err)
+		return false
+	}
+	args = append([]string{"-hide_banner", "-v", "error", "-nostdin", "-y"}, args...)
+	rc, err := run(ctx, os.Stdout, ffmpeg, dir, append(args, filepath.Base(tmp.Name()))...)
+	if err == nil && rc == 0 {
+		var f *os.File
+		f, err = open(tmp.Name())
+		if err == nil {
+			f.Close()
+		}
+		if replace && err == nil {
+			var info os.FileInfo
+			info, err = os.Stat(file)
+			if err == nil {
+				err = os.Chmod(tmp.Name(), info.Mode().Perm())
+			}
+			if err == nil {
+				err = os.Chtimes(tmp.Name(), info.ModTime(), info.ModTime())
+			}
+		}
+		if err == nil {
+			err = os.Rename(tmp.Name(), file)
+		}
+	}
+	if err != nil || rc != 0 {
+		log.Println("Не удалось записать файл", file, err, "код завершения", rc)
+		return false
+	}
+	log.Println("Записан", file)
+	return true
+}
+
+func spectrumPic(file string) (string, bool) {
+	pic := file + ".png"
+	// FFmpeg 5.1 can hang with a 1440-sample FFT; render at 2048 and scale down.
+	ok := renderMedia(pic, false, "-i", "./"+filepath.Base(file),
+		"-filter_complex", "[0:a:0]showspectrumpic=s=1280x1024:legend=0,scale=1280:720,setsar=1[v]",
+		"-map", "[v]", "-frames:v", "1", "-update", "1")
+	return pic, ok
+}
+
+func spectrumCover(file, pic string) {
+	var format []string
+	switch Ext(file) {
+	case dotMP3:
+		format = []string{"-id3v2_version", "3"}
+	case dotFLAC, ".m4a", ".m4b", dotMP4:
+	case ".aif", ".aiff":
+		format = []string{"-write_id3v2", "1"}
+	default:
 		return
 	}
+	args := []string{"-i", "./" + filepath.Base(file), "-i", "./" + filepath.Base(pic),
+		"-map", "0:a", "-map", "1:v:0", "-c", "copy", "-disposition:v:0", "attached_pic",
+		"-metadata:s:v:0", "comment=Cover (front)"}
+	renderMedia(file, true, append(args, format...)...)
+}
+
+func spectrumVideo(file, audio, pic string) {
 	codec := "alac"
 	switch audio {
 	case "mp3", "aac", "alac":
 		codec = "copy"
 	}
-	args := []string{
-		"-hide_banner", "-v", "error", "-nostdin", "-y", "-i", "./" + base,
-		"-filter_complex", "[0:a:0]showwaves=mode=point:rate=10:size=640x120[v]",
-		"-map", "[v]", "-map", "0:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "10",
-		"-c:a", codec, "-movflags", "+faststart", filepath.Base(tmp.Name()),
-	}
-	rc, err := run(ctx, os.Stdout, ffmpeg, dir, args...)
-	if err != nil || rc != 0 {
-		log.Println("Не удалось создать файл", out, err, "код завершения", rc)
-		return
-	}
-	if err := os.Rename(tmp.Name(), out); err != nil {
-		log.Println("Не удалось создать файл", out, err)
-		return
-	}
-	log.Println(file, "~>", out)
+	renderMedia(file+dotMP4, false,
+		"-loop", "1", "-framerate", "10", "-i", "./"+filepath.Base(pic), "-i", "./"+filepath.Base(file),
+		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "veryfast",
+		"-tune", "stillimage,zerolatency", "-pix_fmt", "yuv420p", "-c:a", codec, "-shortest", "-movflags", "+faststart")
 }
