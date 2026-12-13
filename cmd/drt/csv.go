@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"time"
 )
 
 type ATT struct {
@@ -41,19 +40,20 @@ func (r Row) val(key string) (val string) {
 	return
 }
 
-func isFirstAfterSecond(first, second string) bool {
-	fi2, err := os.Stat(second)
-	if err != nil {
+func needsExport(output string, inputs ...string) bool {
+	result, err := os.Stat(output)
+	if err != nil || result.Size() == 0 {
 		return true
 	}
-
-	if fi, err := os.Stat(first); err == nil && fi.ModTime().After(fi2.ModTime()) {
-		return true
+	for _, input := range inputs {
+		if info, err := os.Stat(input); err == nil && info.ModTime().After(result.ModTime()) {
+			return true
+		}
 	}
 	return false
 }
 
-func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) []string {
+func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, probes ...string) []string {
 	res, err := open(title)
 	if err == nil {
 		// Не csv
@@ -107,22 +107,17 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) [
 	if timeline {
 		a, probes, _ = probe(in, base, false)
 	}
-	pcm := false
-	xlac := false
 	outs := []string{resName}
 	switch a {
 	case "pcm_f32le", "pcm_s16le", "pcm_s24le", "pcm_s32le":
-		xlac = true
 		switch e {
 		case dotMOV, dotMXF, dotAVI:
-			pcm = true
 			outs = append(outs, p(dotMP4), p(dotFLAC))
 		default:
 			outs = append(outs, p(dotFLAC))
 		}
 	case "flac", "alac":
 		if e != dotFLAC {
-			xlac = true
 			outs = append(outs, p(dotFLAC))
 		}
 	}
@@ -130,58 +125,35 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) [
 		outs = append(outs, p(dotMP3))
 	}
 
-	if len(outs) > 1 && len(probes) > 0 {
-		exts := []string{}
+	created := make(map[string]bool)
+	if len(probes) > 0 {
 		for _, file := range outs[1:] {
-			exts = append(exts, Ext(file))
-		}
-		if isFirstAfterSecond(resName, p(dotMP3)) ||
-			xlac && isFirstAfterSecond(resName, p(dotFLAC)) ||
-			pcm && isFirstAfterSecond(resName, p(dotMP4)) {
-			args := []string{
-				"-hide_banner",
-				"-v", "error",
-				"-i", base,
+			if !needsExport(file, resName) {
+				continue
 			}
-			if pcm {
-				args = append(args,
-					"-c:v", "copy", "-c:a", "alac", "-y", b(dotMP4),
-				)
-			}
-			if xlac {
+			args := []string{"-i", "./" + base}
+			switch Ext(file) {
+			case dotMP4:
+				args = append(args, "-c:v", "copy", "-c:a", "alac")
+			case dotFLAC:
 				if a == "flac" {
-					args = append(args,
-						"-vn", "-c:a", "copy", "-y", b(dotFLAC),
-					)
+					args = append(args, "-vn", "-c:a", "copy")
 				} else {
-					args = append(args,
-						"-vn", "-compression_level", "12", "-y", b(dotFLAC),
-					)
+					args = append(args, "-vn", "-compression_level", "12")
+				}
+			case dotMP3:
+				if a == "mp3" {
+					args = append(args, "-vn", "-c:a", "copy")
+				} else {
+					args = append(args, "-vn", "-q", "0", "-joint_stereo", "0")
 				}
 			}
-			if a == "mp3" {
-				args = append(args,
-					"-vn", "-c:a", "copy", "-y", b(dotMP3),
-				)
-			} else {
-				args = append(args,
-					"-vn", "-q", "0", "-joint_stereo", "0", "-y", b(dotMP3),
-				)
-			}
-			log.Println(filepath.Ext(base), "~>", exts)
-			rs, err := run(ctx, os.Stdout, "ffmpeg", in, args...)
-			if err == nil && rs == 0 {
-				if pcm {
-					// res.Close()
-					// log.Println(res.Name(), "~>", p(dotMP4), os.Remove(res.Name()))
-					log.Println(resName, "~>", p(dotMP4))
+			if renderMedia(file, false, args...) {
+				created[file] = true
+				if Ext(file) == dotMP4 {
 					defer sources.Delete(resName)
 				}
-			} else {
-				log.Println("Не удалось создать файлы", exts, err, "код завершения", rs)
 			}
-		} else {
-			log.Println("Файлы", exts, "моложе чем", resName)
 		}
 	}
 
@@ -212,10 +184,14 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, probes ...string) [
 			att.parent = fileCSV
 			sources.Store(file, att)
 
-			t.write(file)
-			if i > 0 {
-				now := time.Now()
-				os.Chtimes(file, now, now)
+			if updateTags || created[file] {
+				info, _ := os.Stat(file)
+				t.write(file)
+				if !created[file] && info != nil {
+					if err := os.Chtimes(file, info.ModTime(), info.ModTime()); err != nil {
+						log.Println("Не удалось сохранить дату файла", file, err)
+					}
+				}
 			}
 
 			att.tags = readTags(file)

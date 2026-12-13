@@ -337,7 +337,7 @@ end tell
 				continue
 			}
 			if !slices.Contains(probes, "format_name=mpegts") {
-				outs := att.tags.timeLine(att.album, dir, file, a, "", probes...)
+				outs := att.tags.timeLine(att.album, dir, file, a, "", len(tags) > 0, probes...)
 				if audioOnly {
 					if pic, ok := spectrumPic(file); ok {
 						spectrumVideo(file, a, pic)
@@ -358,16 +358,8 @@ end tell
 				continue
 			}
 			mov := file + dotMOV
-			if f, err := open(mov); err == nil {
-				f.Close()
-			} else {
-				args := []string{"-hide_banner", "-v", "error", "-i", base, "-c", "copy", mov}
-				rc, err := run(ctx, os.Stdout, ffmpeg, dir, args...)
-				if err != nil || rc != 0 {
-					log.Println("Не удалось создать файл", mov, err, "код завершения", rc)
-					continue
-				}
-				log.Println(file, "~>", mov)
+			if needsExport(mov, file) && !renderMedia(mov, false, "-i", "./"+base, "-c", "copy") {
+				continue
 			}
 			sources.Store(mov, att)
 			sources.Delete(file)
@@ -765,6 +757,9 @@ end tell
 			tags := newTags(etc...)
 			if _, ok := tags["=="]; ok {
 				convert(tags)
+				if len(tags) == 0 {
+					tags = nil
+				}
 			}
 			if lenM(&sources)+len(dirs) == 0 {
 				// help
@@ -1051,7 +1046,7 @@ func drCSV(album, out, fileCSV string) {
 			// timeLine
 			resTags := newTags()
 			resTags.csv(fileName, row, "Description", "Keywords", "Comments")
-			resTags.timeLine(album, out, fileName, "", fileCSV)
+			resTags.timeLine(album, out, fileName, "", fileCSV, true)
 			continue
 		}
 		// image := row.val("Duration TC") == "00:00:00:01"

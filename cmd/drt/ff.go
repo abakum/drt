@@ -218,9 +218,12 @@ func renderMedia(file string, replace bool, args ...string) bool {
 
 func spectrumPic(file string) (string, bool) {
 	pic := file + ".png"
+	if !needsExport(pic, file) {
+		return pic, true
+	}
 	// FFmpeg 5.1 can hang with a 1440-sample FFT; render at 2048 and scale down.
 	ok := renderMedia(pic, false, "-i", "./"+filepath.Base(file),
-		"-filter_complex", "[0:a:0]showspectrumpic=s=1280x1024:legend=0,scale=1280:720,setsar=1[v]",
+		"-filter_complex", "[0:a:0]showspectrumpic=s=1280x1024:fscale=log,scale=1280:720,setsar=1[v]",
 		"-map", "[v]", "-frames:v", "1", "-update", "1")
 	return pic, ok
 }
@@ -236,6 +239,16 @@ func spectrumCover(file, pic string) {
 	default:
 		return
 	}
+	dir, base := filepath.Dir(file), filepath.Base(file)
+	if png, err := os.ReadFile(pic); err == nil {
+		var cover bytes.Buffer
+		rc, err := run(ctx, bufio.NewWriter(&cover), ffmpeg, dir,
+			"-hide_banner", "-v", "quiet", "-nostdin", "-i", "./"+base,
+			"-map", "0:v:0?", "-an", "-frames:v", "1", "-c:v", "copy", "-f", "image2pipe", "-")
+		if err == nil && rc == 0 && bytes.Equal(cover.Bytes(), png) {
+			return
+		}
+	}
 	args := []string{"-i", "./" + filepath.Base(file), "-i", "./" + filepath.Base(pic),
 		"-map", "0:a", "-map", "1:v:0", "-c", "copy", "-disposition:v:0", "attached_pic",
 		"-metadata:s:v:0", "comment=Cover (front)"}
@@ -243,12 +256,16 @@ func spectrumCover(file, pic string) {
 }
 
 func spectrumVideo(file, audio, pic string) {
+	out := file + dotMP4
+	if !needsExport(out, file, pic) {
+		return
+	}
 	codec := "alac"
 	switch audio {
 	case "mp3", "aac", "alac":
 		codec = "copy"
 	}
-	renderMedia(file+dotMP4, false,
+	renderMedia(out, false,
 		"-loop", "1", "-framerate", "10", "-i", "./"+filepath.Base(pic), "-i", "./"+filepath.Base(file),
 		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "veryfast",
 		"-tune", "stillimage,zerolatency", "-pix_fmt", "yuv420p", "-c:a", codec, "-shortest", "-movflags", "+faststart")
