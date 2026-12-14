@@ -74,8 +74,8 @@ jobs:
             ref=refs/tags/$tag
             refs=$(git ls-remote --tags origin "$ref" "$ref^{}")
             tag_sha=$(awk '/\^\{\}$/ {peeled=$1} !/\^\{\}$/ {direct=$1} END {print (peeled ? peeled : direct)}' <<< "$refs")
-            if [[ "$GITHUB_REF" != "$ref" || "$tag_sha" != "$GITHUB_SHA" ]]; then
-              echo "Run the release for tag $tag, which must point to $GITHUB_SHA." >&2
+            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "Published tag $tag must point to $GITHUB_SHA. Run from the matching tag or branch commit." >&2
               exit 1
             fi
           fi
