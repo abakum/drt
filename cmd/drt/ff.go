@@ -221,9 +221,9 @@ func spectrumPic(file string) (string, bool) {
 	if !needsExport(pic, file) {
 		return pic, true
 	}
-	// FFmpeg 5.1 can hang with a 1440-sample FFT; render at 2048 and scale down.
+	// Keep the FFT size a power of two for mono and stereo on FFmpeg 5.1.
 	ok := renderMedia(pic, false, "-i", "./"+filepath.Base(file),
-		"-filter_complex", "[0:a:0]showspectrumpic=s=1280x1024:fscale=log,scale=1280:720,setsar=1[v]",
+		"-filter_complex", "[0:a:0]aformat=channel_layouts=mono|stereo,showspectrumpic=s=1280x1024:mode=separate:fscale=log,scale=1280:720,setsar=1[v]",
 		"-map", "[v]", "-frames:v", "1", "-update", "1")
 	return pic, ok
 }
