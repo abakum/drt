@@ -149,9 +149,19 @@ go install github.com/abakum/drt/cmd/drt@main
 ```
 cd ~/src
 git clone https://github.com/abakum/drt
-cd drt/cmd/drt
-go install
+cd drt
+make install
 ```
+
+`make install` устанавливает только команду `drt` в `GOBIN` (или в `GOPATH/bin`), не меняя настройки рабочего стола. Для сборки на Linux нужны C-компилятор, `pkg-config` и заголовки GTK 3 (`libgtk-3-dev` в Debian/Ubuntu); на macOS нужны Xcode Command Line Tools. `make windows` собирает `dist/windows-amd64/drt.exe` без cgo.
+
+Готовые архивы для Windows x86-64, Linux x86-64 и macOS Intel/Apple Silicon публикуются в [GitHub Releases](https://github.com/abakum/drt/releases). Для бинарника Linux нужен GTK 3 (`libgtk-3.so.0`) и совместимая glibc: сборка выполняется на Ubuntu 24.04, требуемые версии символов выводятся в журнале сборки. Бинарники macOS не подписаны сертификатом Developer ID и не нотарифицированы.
+
+### Как выпустить релиз
+
+1. Опубликуй workflow `Build and Release` в основной ветке. Для пробной сборки запусти его с `release=false`.
+2. На чистой ветке выполни `make bump` для увеличения patch-версии или `make bump VERSION=X.Y.Z` для явного выбора версии. Команда создаёт коммит версии и отправляет только тег `vX.Y.Z-lw`; коммит версии нужно отдельно включить в основную ветку.
+3. Вручную запусти `Build and Release` для нового тега с `release=true` и всеми четырьмя платформами. Например: `gh workflow run build.yml --ref v0.1.4-lw`. Релиз содержит архивы и `SHA256SUMS` для проверки загрузок.
 
 # Как установить drTags
 
