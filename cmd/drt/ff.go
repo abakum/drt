@@ -32,7 +32,35 @@ func ffFallbackLink(bin, dir, ext string) string {
 }
 
 func run(ctx context.Context, writer io.Writer, bin, root string, args ...string) (rc uint32, err error) {
+	return runFF(ctx, writer, bin, root, false, args...)
+}
+
+func runFF(ctx context.Context, writer io.Writer, bin, root string, errorsOnly bool, args ...string) (rc uint32, err error) {
+	usingWASM := true
+	var diagnostics bytes.Buffer
+	var stderr io.Writer = os.Stderr
+	if errorsOnly {
+		stderr = &diagnostics
+	}
 	qArgs := []string{bin}
+	if errorsOnly {
+		defer func() {
+			if err != nil || rc != 0 {
+				if usingWASM {
+					log.Output(3, "Использую встроенный "+bin+" v5.1.6 wasm")
+				}
+				log.Output(3, strings.Join(qArgs, " "))
+				_, _ = os.Stderr.Write(diagnostics.Bytes())
+			}
+		}()
+	}
+	if bw, ok := writer.(*bufio.Writer); ok {
+		defer func() {
+			if flushErr := bw.Flush(); err == nil {
+				err = flushErr
+			}
+		}()
+	}
 	for _, arg := range args {
 		if strings.Contains(arg, " ") {
 			arg = `"` + arg + `"`
@@ -40,6 +68,9 @@ func run(ctx context.Context, writer io.Writer, bin, root string, args ...string
 		qArgs = append(qArgs, arg)
 	}
 	out := func(wasm bool) {
+		if errorsOnly {
+			return
+		}
 		if wasm {
 			log.Output(3, "Использую встроенный "+bin+" v5.1.6 wasm")
 			// } else {
@@ -58,13 +89,14 @@ func run(ctx context.Context, writer io.Writer, bin, root string, args ...string
 			// log.Println(resolved, err, resolved != exe, "resolved, err, resolved != exe")
 			// return 0, nil
 			qArgs[0] = lp
+			usingWASM = false
 			out(false)
 
 			cmd := exec.CommandContext(ctx, lp, args...)
 			cmd.Dir = root
 			cmd.Stdin = os.Stdin
 			cmd.Stdout = writer
-			cmd.Stderr = os.Stderr
+			cmd.Stderr = stderr
 			err = cmd.Run()
 			if cmd.ProcessState == nil {
 				return 1, err
@@ -82,7 +114,7 @@ func run(ctx context.Context, writer io.Writer, bin, root string, args ...string
 		Name:   bin,
 		Stdin:  os.Stdin,
 		Stdout: writer,
-		Stderr: os.Stderr,
+		Stderr: stderr,
 		Args:   args,
 		Config: func(cfg wazero.ModuleConfig) wazero.ModuleConfig {
 			for _, kv := range os.Environ() {
@@ -98,10 +130,6 @@ func run(ctx context.Context, writer io.Writer, bin, root string, args ...string
 			return cfg.WithFSConfig(fscfg)
 		},
 	})
-	// Для exec не требуется а после ffmpreg.Run нужен flush
-	if bw, ok := writer.(*bufio.Writer); ok {
-		bw.Flush()
-	}
 	return
 }
 
@@ -183,6 +211,10 @@ func probe(dir, base string, video bool) (audio string, lines []string, audioOnl
 }
 
 func renderMedia(file string, replace bool, args ...string) bool {
+	return renderMediaChecked(file, replace, nil, args...)
+}
+
+func renderMediaChecked(file string, replace bool, check func(string) error, args ...string) bool {
 	dir := filepath.Dir(file)
 	tmp, err := os.CreateTemp(dir, ".drt-media-*"+Ext(file))
 	if err != nil {
@@ -201,6 +233,9 @@ func renderMedia(file string, replace bool, args ...string) bool {
 		f, err = open(tmp.Name())
 		if err == nil {
 			f.Close()
+		}
+		if err == nil && check != nil {
+			err = check(tmp.Name())
 		}
 		if replace && err == nil {
 			var info os.FileInfo
@@ -236,45 +271,36 @@ func spectrumPic(file string) (string, bool) {
 	return pic, ok
 }
 
-func spectrumCover(file, pic string) {
-	var format []string
-	switch Ext(file) {
-	case dotMP3:
-		format = []string{"-id3v2_version", "3"}
-	case dotFLAC, ".m4a", ".m4b", dotMP4:
-	case ".aif", ".aiff":
-		format = []string{"-write_id3v2", "1"}
-	default:
+func spectrumVideo(file, audio string, image coverImage) {
+	pic := image.path
+	out := file + dotMP4
+	digest, err := imageDigest(pic)
+	if err != nil {
+		log.Println("Не удалось прочитать обложку", pic, err)
 		return
 	}
-	dir, base := filepath.Dir(file), filepath.Base(file)
-	if png, err := os.ReadFile(pic); err == nil {
-		var cover bytes.Buffer
-		rc, err := run(ctx, bufio.NewWriter(&cover), ffmpeg, dir,
-			"-hide_banner", "-v", "quiet", "-nostdin", "-i", "./"+base,
-			"-map", "0:v:0?", "-an", "-frames:v", "1", "-c:v", "copy", "-f", "image2pipe", "-")
-		if err == nil && rc == 0 && bytes.Equal(cover.Bytes(), png) {
-			return
+	if !needsExport(out, file, pic) {
+		if info, err := coverProbe(out); err == nil {
+			previous := mediaTag(info.Format.Tags, "drt_cover_sha256")
+			if previous == digest || (previous == "" && pic == file+".png") {
+				return
+			}
 		}
 	}
-	args := []string{"-i", "./" + filepath.Base(file), "-i", "./" + filepath.Base(pic),
-		"-map", "0:a", "-map", "1:v:0", "-c", "copy", "-disposition:v:0", "attached_pic",
-		"-metadata:s:v:0", "comment=Cover (front)"}
-	renderMedia(file, true, append(args, format...)...)
-}
-
-func spectrumVideo(file, audio, pic string) {
-	out := file + dotMP4
-	if !needsExport(out, file, pic) {
+	input, cleanup, err := prepareCover(file, image.png)
+	if err != nil {
+		log.Println("Не удалось открыть обложку", pic, err)
 		return
 	}
+	defer cleanup()
 	codec := "alac"
 	switch audio {
 	case "mp3", "aac", "alac":
 		codec = "copy"
 	}
 	renderMedia(out, false,
-		"-loop", "1", "-framerate", "10", "-i", "./"+filepath.Base(pic), "-i", "./"+filepath.Base(file),
+		"-loop", "1", "-framerate", "10", "-i", input, "-i", "./"+filepath.Base(file),
 		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "veryfast",
-		"-tune", "stillimage,zerolatency", "-pix_fmt", "yuv420p", "-c:a", codec, "-shortest", "-movflags", "+faststart")
+		"-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-tune", "stillimage,zerolatency", "-pix_fmt", "yuv420p", "-c:a", codec, "-shortest",
+		"-metadata", "drt_cover_sha256="+digest, "-movflags", "+faststart+use_metadata_tags")
 }

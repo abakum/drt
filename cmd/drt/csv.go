@@ -166,6 +166,7 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 		delete(tags, "==")
 		t.set("Из командной строки", tags)
 	}
+	cover := coverValue(*t)
 	for i, file := range outs {
 		f, err := open(file)
 		if err == nil {
@@ -190,6 +191,11 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 				if !created[file] && info != nil {
 					if err := os.Chtimes(file, info.ModTime(), info.ModTime()); err != nil {
 						log.Println("Не удалось сохранить дату файла", file, err)
+					}
+				}
+				if timeline {
+					if pic, ok := selectCover(file, cover, false, false); ok {
+						writeCover(file, pic)
 					}
 				}
 			}

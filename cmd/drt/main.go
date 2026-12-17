@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -321,7 +322,12 @@ end tell
 	// log.Println("dirs", dirs)
 
 	convert := func(tags Tags) {
+		tags = maps.Clone(tags)
+		cover := coverValue(tags)
+		_, hasCover := tags[coverTag]
+		clearCover := hasCover && cover == ""
 		delete(tags, "==")
+		delete(tags, coverTag)
 		for _, file := range mapKeys("*", false) {
 			att, _ := sourcesL(file)
 			if att == nil || Ext(file) == dotCSV {
@@ -331,31 +337,29 @@ end tell
 			a, probes, audioOnly := probe(dir, base, false)
 			att.audio = a
 			if len(tags) > 0 {
-				swrpp(file, att, tags)
+				swrpp(file, att, tags, true)
 			}
 			if len(probes) == 0 {
 				continue
 			}
 			if !slices.Contains(probes, "format_name=mpegts") {
 				outs := att.tags.timeLine(att.album, dir, file, a, "", len(tags) > 0, probes...)
-				if audioOnly {
-					if pic, ok := spectrumPic(file); ok {
+				if pic, ok := applyCover(file, cover, clearCover, true, audioOnly); ok {
+					if audioOnly {
 						spectrumVideo(file, a, pic)
-						spectrumCover(file, pic)
 					}
+					writeCover(file, pic)
 				}
 				for _, out := range outs {
-					if ext := Ext(out); ext != dotFLAC && ext != dotMP3 {
-						continue
-					}
-					if f, err := open(out); err == nil {
-						f.Close()
-						if pic, ok := spectrumPic(out); ok {
-							spectrumCover(out, pic)
-						}
+					ext := Ext(out)
+					if pic, ok := applyCover(out, cover, clearCover, true, ext == dotFLAC || ext == dotMP3); ok {
+						writeCover(out, pic)
 					}
 				}
 				continue
+			}
+			if pic, ok := applyCover(file, cover, clearCover, true, false); ok {
+				writeCover(file, pic)
 			}
 			mov := file + dotMOV
 			if needsExport(mov, file) && !renderMedia(mov, false, "-i", "./"+base, "-c", "copy") {
@@ -392,9 +396,7 @@ end tell
 			swrpp(file, att, nil)
 
 			if argsTags && !cliConvert {
-				att.tags.set("Меняю", newTags(etc...))
-				att.tags.write(file)
-				readTags(file).print(2, file, false)
+				swrpp(file, att, cliTags)
 			}
 		}
 		if cliConvert {
@@ -584,6 +586,9 @@ end tell
 							return
 						}
 						file := event.Name
+						if strings.HasPrefix(filepath.Base(file), ".") {
+							continue
+						}
 						// log.Println(event.Op.String(), file)
 						e := Ext(file)
 						if event.Has(fsnotify.Remove) {
@@ -648,7 +653,7 @@ end tell
 				continue
 			}
 			if att, _ := sourcesL(file); att != nil {
-				att.tags.print(2, file, true)
+				printMediaTags(file, att.tags, true)
 			}
 		}
 
@@ -657,7 +662,7 @@ end tell
 			log.Println(trg)
 			for _, file := range results {
 				if att, _ := sourcesL(file); att != nil {
-					att.tags.print(2, file, true)
+					printMediaTags(file, att.tags, true)
 				}
 			}
 		}
@@ -675,7 +680,9 @@ end tell
 				if s == "" {
 					break
 				}
-				if s == "==" || (!strings.Contains(s, `"`) && !strings.Contains(s, `'`) && !darwin) {
+				first := strings.TrimPrefix(s, `"`)
+				key, _, _ := strings.Cut(first, "=")
+				if s == "==" || strings.EqualFold(strings.TrimSpace(key), coverTag) || (!strings.Contains(s, `"`) && !strings.Contains(s, `'`) && !darwin) {
 					// tags
 					etc = append(etc, s)
 					continue
@@ -718,7 +725,10 @@ end tell
 					if err == nil {
 						f.Close()
 						if !slices.Contains(dots, Ext(file)) && !CanRead(file) {
-							continue
+							media, err := coverProbe(file)
+							if err != nil || len(media.Streams) == 0 || isCoverImage(file, true) {
+								continue
+							}
 						}
 
 						if _, ok := sources.Load(file); !ok {
@@ -755,11 +765,10 @@ end tell
 			}
 			// Закончил ввод тэгов
 			tags := newTags(etc...)
-			if _, ok := tags["=="]; ok {
+			_, converting := tags["=="]
+			if converting {
 				convert(tags)
-				if len(tags) == 0 {
-					tags = nil
-				}
+				tags = nil
 			}
 			if lenM(&sources)+len(dirs) == 0 {
 				// help
@@ -808,18 +817,53 @@ end tell
 }
 
 // Set tags Write file Read file Print tags Parse att
-func swrpp(file string, att *ATT, tags Tags) {
+func swrpp(file string, att *ATT, tags Tags, skipCover ...bool) {
 	if att == nil || file == "" {
 		return
 	}
+	if _, err := os.Stat(file); os.IsNotExist(err) {
+		return
+	}
+	var appliedCover string
 	if tags != nil {
-		att.tags.set("", tags)
-		att.tags.write(file)
+		text := maps.Clone(tags)
+		delete(text, coverTag)
+		if len(text) > 0 {
+			att.tags.set("", text)
+			att.tags.write(file)
+		}
+		if len(skipCover) == 0 {
+			cover := coverValue(tags)
+			_, hasCover := tags[coverTag]
+			if pic, ok := applyCover(file, cover, hasCover && cover == "", false, false); ok {
+				if writeCover(file, pic, true) {
+					appliedCover = pic.path
+				}
+			}
+		}
 	}
 
 	att.tags = readTags(file)
-	att.tags.print(2, file, false)
+	if len(skipCover) == 0 {
+		printMediaTags(file, att.tags, false, appliedCover)
+	} else {
+		att.tags.print(2, file, false)
+	}
 	att.tags.parse(att.album, att.title)
+}
+
+func printMediaTags(file string, tags Tags, slash bool, appliedCover ...string) {
+	var pic string
+	if len(appliedCover) > 0 {
+		pic = appliedCover[0]
+	}
+	if pic != "" || (Ext(file) != dotCSV && mediaHasNoCover(file)) {
+		withCover := make(Tags, len(tags)+1)
+		maps.Copy(withCover, tags)
+		withCover[coverTag] = []string{pic}
+		tags = withCover
+	}
+	tags.print(3, file, slash)
 }
 
 // Упорядочим цикл по m.
@@ -853,7 +897,7 @@ func mapKeys(parent string, out ...bool) (keys []string) {
 		}
 	}
 	for _, key := range all {
-		if !slices.Contains(dots, Ext(key)) && CanRead(key) {
+		if !slices.Contains(dots, Ext(key)) {
 			keys = append(keys, key)
 		}
 	}

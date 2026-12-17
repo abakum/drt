@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	HT = "HASHTAGS"
-	EC = "ENCODER"
-	DS = "DESCRIPTION"
+	HT       = "HASHTAGS"
+	EC       = "ENCODER"
+	DS       = "DESCRIPTION"
+	coverTag = "COVER"
 )
 
 type Tags map[string][]string
@@ -97,8 +98,31 @@ func readTags(file string) (tags Tags) {
 		log.Output(3, fmt.Sprintln("Ошибка чтения тэгов", err))
 	}
 	tags.fixKey()
+	tags.normalizeMP3Lists(file)
 	tags.fixVal()
 	return
+}
+
+func (tags Tags) normalizeMP3Lists(file string) {
+	if Ext(file) == dotMP3 {
+		for key, vals := range tags {
+			switch key {
+			case taglib.Title, taglib.Comment, HT, coverTag:
+				continue
+			}
+			if len(vals) == 1 && strings.Contains(vals[0], ";") {
+				var list []string
+				for _, val := range strings.Split(vals[0], ";") {
+					if val = strings.TrimSpace(val); val != "" {
+						list = append(list, val)
+					}
+				}
+				if len(list) > 1 {
+					tags[key] = list
+				}
+			}
+		}
+	}
 }
 
 // Выведем tags с title.
@@ -211,10 +235,20 @@ func newTags(ss ...string) (tags Tags) {
 	tags = make(Tags)
 	old := taglib.Comment
 	for _, s := range ss {
+		if key, value, ok := strings.Cut(s, "="); ok && strings.EqualFold(strings.TrimSpace(key), coverTag) {
+			tags[coverTag] = []string{coverPath(value)}
+			old = taglib.Comment
+			continue
+		}
 		// kvs := strings.Split(s, ",")
 		// "a=b,c",d=e
 		kvs, _ := csv.NewReader(strings.NewReader(s)).Read()
 		for _, kv := range kvs {
+			if key, value, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(key), coverTag) {
+				tags[coverTag] = []string{coverPath(value)}
+				old = taglib.Comment
+				continue
+			}
 			kva := strings.Split(kv, "=")
 			key := strings.ToUpper(kva[0])
 			key = strings.TrimSpace(key)
@@ -225,11 +259,19 @@ func newTags(ss ...string) (tags Tags) {
 				if key == "" && strings.TrimSpace(kva[1]) == "" {
 					if len(kva) > 2 && strings.TrimSpace(kva[2]) == "" {
 						// ffmpeg
-						tags = Tags{"==": nil}
+						tags["=="] = nil
 						continue
 					}
 					// С чистого листа
+					cover, hasCover := tags[coverTag]
+					_, convert := tags["=="]
 					tags = Tags{"=": nil}
+					if hasCover {
+						tags[coverTag] = cover
+					}
+					if convert {
+						tags["=="] = nil
+					}
 					continue
 				}
 				old = key
@@ -263,14 +305,36 @@ func removeNonAlphaNumSp(s string) string {
 	return re.ReplaceAllString(s, "")
 }
 
+func coverPath(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) && len(value) >= 2 {
+		return value[1 : len(value)-1]
+	}
+	return value
+}
+
+func coverValue(tags Tags) string {
+	values := tags[coverTag]
+	if len(values) == 0 {
+		return ""
+	}
+	return values[len(values)-1]
+}
+
 func (t *Tags) write(file string) {
+	delete(*t, coverTag)
+	(*t).normalizeMP3Lists(file)
 	t.delEmpty()
+	dateDash(t, false)
+	t.setHashtags(file)
+	t.writeTextTags(file)
+}
+
+func (t *Tags) setHashtags(file string) {
 	uniq := make(map[string]bool) // отбросим повторения хэштэгов
 	if LL(file) {
 		uniq["#LL"] = true
 	}
-
-	dateDash(t, false)
 
 	for key, vs := range *t {
 		switch key {
@@ -338,7 +402,9 @@ func (t *Tags) write(file string) {
 	if len(hashTags) > 0 {
 		t.setVals(HT, strings.Join(hashTags, " "))
 	}
+}
 
+func (t *Tags) writeTextTags(file string) {
 	vals, comment := t.vals(taglib.Comment)
 	mp3 := Ext(file) == dotMP3
 	if comment {
