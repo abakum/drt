@@ -929,11 +929,8 @@ func help() {
 		copyLUA(lua, drt+dotLUA, DRS...) // Копируем lua
 		// Устанавливаем ffmpeg и ffprobe
 		for _, ff := range []string{ffmpeg, ffprobe} {
-			ff = ff + ext
-			if _, err := exec.LookPath(ff); err != nil {
-				// Если не установлены ffmpeg или ffprobe
-				ff = filepath.Join(dir, ff)
-				mkLink(exe, ff, true, false)
+			if link := ffFallbackLink(ff, dir, ext); link != "" {
+				mkLink(exe, link, true, false)
 			}
 		}
 	}

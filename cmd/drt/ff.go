@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,6 +23,13 @@ const (
 	ffprobe = "ffprobe"
 	ffmpeg  = "ffmpeg"
 )
+
+func ffFallbackLink(bin, dir, ext string) string {
+	if _, err := exec.LookPath(bin); err == nil || errors.Is(err, exec.ErrDot) {
+		return ""
+	}
+	return filepath.Join(dir, bin+ext)
+}
 
 func run(ctx context.Context, writer io.Writer, bin, root string, args ...string) (rc uint32, err error) {
 	qArgs := []string{bin}
