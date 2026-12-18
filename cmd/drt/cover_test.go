@@ -368,6 +368,74 @@ func TestCoverPreservesMatroska(t *testing.T) {
 	}
 }
 
+func TestCoverVideoFLAC(t *testing.T) {
+	ff := ffCoverFixture(t)
+	if output, err := exec.Command(ff, "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:d=0.1", "-c:v", "libx264", "-f", "null", "-").CombinedOutput(); err != nil {
+		t.Skipf("libx264: %v: %s", err, output)
+	}
+	for _, tc := range []struct {
+		name, ext, inputCodec, hashCodec string
+		wasm                            bool
+	}{
+		{"native/flac", ".flac", "flac", "copy", false},
+		{"native/pcm", ".wav", "pcm_s16le", "pcm_s16le", false},
+		{"wasm/flac", ".flac", "flac", "copy", true},
+		{"wasm/pcm", ".wav", "pcm_s16le", "pcm_s16le", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "foo"+tc.ext)
+			if output, err := exec.Command(ff, "-v", "error", "-f", "lavfi", "-i", "sine=d=0.3", "-c:a", tc.inputCodec, file).CombinedOutput(); err != nil {
+				t.Fatalf("audio fixture: %v: %s", err, output)
+			}
+			pic := filepath.Join(dir, "cover.png")
+			coverFixture(t, pic, 1)
+			if tc.wasm {
+				t.Setenv("PATH", t.TempDir())
+				t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			}
+			image, ok := selectCover(file, pic, true, false)
+			if !ok {
+				t.Fatal("cover selection failed")
+			}
+			video := file + dotMP4
+			spectrumVideo(file, tc.inputCodec, image)
+			info, err := coverProbe(video)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var audio, visual bool
+			for _, stream := range info.Streams {
+				audio = audio || (stream.Type == "audio" && stream.Codec == "flac")
+				visual = visual || (stream.Type == "video" && stream.Disposition["attached_pic"] == 0)
+			}
+			if !audio || !visual {
+				t.Fatalf("expected FLAC audio and video, got %+v", info.Streams)
+			}
+			hash := func(path string) []byte {
+				t.Helper()
+				out, err := exec.Command(ff, "-v", "error", "-i", path, "-map", "0:a:0", "-c:a", tc.hashCodec, "-f", "hash", "-").CombinedOutput()
+				if err != nil {
+					t.Fatalf("audio hash: %v: %s", err, out)
+				}
+				return out
+			}
+			if source, output := hash(file), hash(video); !bytes.Equal(source, output) {
+				t.Fatalf("audio hash changed: %s != %s", source, output)
+			}
+			before, err := os.Stat(video)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spectrumVideo(file, tc.inputCodec, image)
+			after, err := os.Stat(video)
+			if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("fresh video was regenerated")
+			}
+		})
+	}
+}
+
 func TestCoverVideoFreshness(t *testing.T) {
 	ff := ffCoverFixture(t)
 	dir := t.TempDir()

@@ -293,14 +293,19 @@ func spectrumVideo(file, audio string, image coverImage) {
 		return
 	}
 	defer cleanup()
-	codec := "alac"
+	codec := "flac"
 	switch audio {
-	case "mp3", "aac", "alac":
+	case "mp3", "aac", "alac", "flac":
 		codec = "copy"
 	}
-	renderMedia(out, false,
-		"-loop", "1", "-framerate", "10", "-i", input, "-i", "./"+filepath.Base(file),
+	args := []string{
+		"-loop", "1", "-framerate", "10", "-i", input, "-i", "./" + filepath.Base(file),
 		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "veryfast",
 		"-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-tune", "stillimage,zerolatency", "-pix_fmt", "yuv420p", "-c:a", codec, "-shortest",
-		"-metadata", "drt_cover_sha256="+digest, "-movflags", "+faststart+use_metadata_tags")
+		"-metadata", "drt_cover_sha256=" + digest, "-movflags", "+faststart+use_metadata_tags",
+	}
+	if codec == "flac" || audio == "flac" {
+		args = append(args, "-strict", "experimental")
+	}
+	renderMedia(out, false, args...)
 }
