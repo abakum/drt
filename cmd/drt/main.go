@@ -80,7 +80,7 @@ const (
 
 var (
 	dots = []string{dotCSV, dotMOV, dotMXF, dotAVI, dotWAV, dotAAC, // результаты DR
-		dotMP4, dotFLAC, dotMP3} // Результаты drt - mp4 с alac
+		dotMP4, dotFLAC, dotMP3} // Результаты drt
 	ctx      context.Context
 	cncl     context.CancelFunc
 	argsTags bool // Тэги в командной строке
@@ -328,27 +328,57 @@ end tell
 		clearCover := hasCover && cover == ""
 		delete(tags, "==")
 		delete(tags, coverTag)
-		for _, file := range mapKeys("*", false) {
+		type mediaProbe struct {
+			audio     string
+			lines     []string
+			audioOnly bool
+		}
+		inputs := make(map[string]mediaProbe)
+		nonMP3 := make(map[string]bool)
+		files := mapKeys("*", false)
+		for _, file := range files {
+			if Ext(file) == dotCSV {
+				continue
+			}
+			audio, lines, audioOnly := probe(filepath.Dir(file), filepath.Base(file), false)
+			inputs[file] = mediaProbe{audio, lines, audioOnly}
+			hasVideo := !audioOnly && slices.ContainsFunc(lines, func(line string) bool {
+				return strings.HasPrefix(line, "width=")
+			})
+			if hasVideo || (audio != "" && audio != "mp3") {
+				nonMP3[trimExt(file)] = true
+			}
+		}
+		for _, file := range files {
 			att, _ := sourcesL(file)
 			if att == nil || Ext(file) == dotCSV {
 				continue
 			}
 			dir, base := filepath.Dir(file), filepath.Base(file)
-			a, probes, audioOnly := probe(dir, base, false)
+			input := inputs[file]
+			a, probes, audioOnly := input.audio, input.lines, input.audioOnly
 			att.audio = a
+			rawAC3 := a == "ac3" && slices.Contains(probes, "format_name=ac3")
 			if len(tags) > 0 {
-				swrpp(file, att, tags, true)
+				if rawAC3 {
+					att.tags.set("", maps.Clone(tags))
+				} else {
+					swrpp(file, att, tags, true)
+				}
 			}
 			if len(probes) == 0 {
 				continue
 			}
 			if !slices.Contains(probes, "format_name=mpegts") {
 				outs := att.tags.timeLine(att.album, dir, file, a, "", len(tags) > 0, probes...)
-				if pic, ok := applyCover(file, cover, clearCover, true, audioOnly); ok {
-					if audioOnly {
+				vkVideo := audioOnly && (a != "mp3" || !nonMP3[trimExt(file)])
+				if pic, ok := applyCover(file, cover, clearCover && !rawAC3, true, vkVideo && !clearCover); ok {
+					if vkVideo {
 						spectrumVideo(file, a, pic)
 					}
-					writeCover(file, pic)
+					if !rawAC3 {
+						writeCover(file, pic)
+					}
 				}
 				for _, out := range outs {
 					ext := Ext(out)
@@ -734,7 +764,7 @@ end tell
 						if _, ok := sources.Load(file); !ok {
 							// Новые
 							out, album, ext, title := oaet(file)
-							att := &ATT{album, title, newTags(), false, "", ""}
+							att := &ATT{album: album, title: title, tags: newTags()}
 							sources.Store(file, att)
 							if ext == dotCSV {
 								drCSV(album, out, file)
@@ -825,11 +855,17 @@ func swrpp(file string, att *ATT, tags Tags, skipCover ...bool) {
 		return
 	}
 	var appliedCover string
-	if tags != nil {
+	if tags != nil && !rawAudioTagsUnsupported(file) {
 		text := maps.Clone(tags)
 		delete(text, coverTag)
 		if len(text) > 0 {
 			att.tags.set("", text)
+			att.cleared = newTags()
+			for key, values := range att.tags {
+				if len(values) == 0 {
+					att.cleared[key] = nil
+				}
+			}
 			att.tags.write(file)
 		}
 		if len(skipCover) == 0 {
@@ -843,7 +879,7 @@ func swrpp(file string, att *ATT, tags Tags, skipCover ...bool) {
 		}
 	}
 
-	att.tags = readTags(file)
+	att.readTags(file)
 	if len(skipCover) == 0 {
 		printMediaTags(file, att.tags, false, appliedCover)
 	} else {
@@ -916,13 +952,23 @@ func oaet(args1 string) (out, album, ext, title string) {
 	album = filepath.Base(out)
 	// b
 	ext = Ext(args1)
-	// .d
-	title = filepath.Base(args1)
-	// c.d
-	// title = strings.TrimSuffix(title, ext)
-	title = trimExt(title)
-	// c
+	title = fileTitle(args1)
 	return
+}
+
+func fileTitle(path string) string {
+	base := filepath.Base(path)
+	for ext := Ext(base); len(ext) > 1 && len(ext) < len(base); ext = Ext(base) {
+		// Strip known extensions from the end without discarding title punctuation.
+		if !slices.Contains(dots, ext) && !slices.Contains([]string{
+			".ac3", ".eac3", ".m4a", ".m4v", ".mkv", ".webm", ".ogg", ".oga", ".opus", ".aif", ".aiff",
+			".wma", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg", ".flv", ".ape", ".wv", ".dsf", ".dff", ".tak", ".tta", ".ofr", ".3gp",
+		}, ext) {
+			break
+		}
+		base = base[:len(base)-len(ext)]
+	}
+	return base
 }
 
 func help() {

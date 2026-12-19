@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,6 +25,42 @@ const (
 	ffprobe = "ffprobe"
 	ffmpeg  = "ffmpeg"
 )
+
+func mp3Filter(dir string, input []string, ac3 bool) (string, bool) {
+	format := "aformat=sample_fmts=fltp:channel_layouts=stereo"
+	if !ac3 {
+		format += "|mono"
+	}
+	const peakKey = "lavfi.astats.Overall.Peak_level"
+	var report bytes.Buffer
+	args := append([]string{"-hide_banner", "-v", "error", "-nostdin"}, input...)
+	args = append(args, "-map", "0:a:0", "-af", format+
+		",astats=metadata=1:measure_perchannel=none:measure_overall=Peak_level,ametadata=mode=print:key="+peakKey+":file=-",
+		"-f", "null", "-")
+	rc, err := run(ctx, &report, ffmpeg, dir, args...)
+	if err != nil || rc != 0 {
+		log.Println("Не удалось измерить пик для MP3", err, "код завершения", rc)
+		return "", false
+	}
+	// astats reports a running peak; the last value covers the entire input.
+	output := report.String()
+	key := peakKey + "="
+	i := strings.LastIndex(output, key)
+	if i < 0 {
+		log.Println("Не удалось прочитать пик для MP3")
+		return "", false
+	}
+	value, _, _ := strings.Cut(output[i+len(key):], "\n")
+	peak, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	if err != nil || math.IsNaN(peak) || math.IsInf(peak, 1) {
+		log.Println("Не удалось прочитать пик для MP3", value)
+		return "", false
+	}
+	if math.IsInf(peak, -1) {
+		return format, true
+	}
+	return format + ",volume=" + strconv.FormatFloat(-1-peak, 'f', 6, 64) + "dB", true
+}
 
 func ffFallbackLink(bin, dir, ext string) string {
 	if _, err := exec.LookPath(bin); err == nil || errors.Is(err, exec.ErrDot) {
@@ -282,7 +320,9 @@ func spectrumVideo(file, audio string, image coverImage) {
 	if !needsExport(out, file, pic) {
 		if info, err := coverProbe(out); err == nil {
 			previous := mediaTag(info.Format.Tags, "drt_cover_sha256")
-			if previous == digest || (previous == "" && pic == file+".png") {
+			if (audio != "ac3" || slices.ContainsFunc(info.Streams, func(stream coverStream) bool {
+				return stream.Type == "audio" && stream.Codec == "ac3"
+			})) && (previous == digest || (previous == "" && pic == file+".png")) {
 				return
 			}
 		}
@@ -295,7 +335,7 @@ func spectrumVideo(file, audio string, image coverImage) {
 	defer cleanup()
 	codec := "flac"
 	switch audio {
-	case "mp3", "aac", "alac", "flac":
+	case "mp3", "aac", "alac", "flac", "ac3":
 		codec = "copy"
 	}
 	args := []string{

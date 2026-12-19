@@ -8,12 +8,13 @@ import (
 )
 
 type ATT struct {
-	album  string
-	title  string
-	tags   Tags
-	out    bool
-	audio  string
-	parent string
+	album   string
+	title   string
+	tags    Tags
+	out     bool
+	audio   string
+	parent  string
+	cleared Tags
 }
 
 type Row struct {
@@ -107,8 +108,30 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 	if timeline {
 		a, probes, _ = probe(in, base, false)
 	}
+	rawAC3 := a == "ac3" && slices.Contains(probes, "format_name=ac3")
 	outs := []string{resName}
 	switch a {
+	case "ac3":
+		if rawAC3 && e != dotMP4 {
+			mp4 := p(dotMP4)
+			info, err := os.Lstat(mp4)
+			if os.IsNotExist(err) || (err == nil && info.Mode().IsRegular() && info.Size() == 0) {
+				outs = append(outs, mp4)
+			} else {
+				if err == nil && info.Mode().IsRegular() {
+					media, err := coverProbe(mp4)
+					if err == nil && len(media.Streams) > 0 && media.Streams[0].Type == "audio" && media.Streams[0].Codec == "ac3" &&
+						!slices.ContainsFunc(media.Streams[1:], func(stream coverStream) bool {
+							return stream.Disposition["attached_pic"] == 0
+						}) {
+						outs = append(outs, mp4)
+					}
+				}
+				if len(outs) == 1 {
+					log.Println("Не заменяю существующий файл", mp4)
+				}
+			}
+		}
 	case "pcm_f32le", "pcm_s16le", "pcm_s24le", "pcm_s32le":
 		switch e {
 		case dotMOV, dotMXF, dotAVI:
@@ -134,7 +157,11 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 			args := []string{"-i", "./" + base}
 			switch Ext(file) {
 			case dotMP4:
-				args = append(args, "-c:v", "copy", "-c:a", "alac")
+				if rawAC3 {
+					args = append(args, "-map", "0:a:0", "-c:a", "copy")
+				} else {
+					args = append(args, "-c:v", "copy", "-c:a", "flac", "-strict", "experimental")
+				}
 			case dotFLAC:
 				if a == "flac" {
 					args = append(args, "-vn", "-c:a", "copy")
@@ -145,12 +172,19 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 				if a == "mp3" {
 					args = append(args, "-vn", "-c:a", "copy")
 				} else {
-					args = append(args, "-vn", "-q", "0", "-joint_stereo", "0")
+					if a == "ac3" {
+						args = append([]string{"-drc_scale", "0"}, args...)
+					}
+					filter, ok := mp3Filter(in, args, a == "ac3")
+					if !ok {
+						continue
+					}
+					args = append(args, "-map", "0:a:0", "-af", filter, "-q", "0", "-joint_stereo", "0")
 				}
 			}
 			if renderMedia(file, false, args...) {
 				created[file] = true
-				if Ext(file) == dotMP4 {
+				if Ext(file) == dotMP4 && !rawAC3 {
 					defer sources.Delete(resName)
 				}
 			}
@@ -159,8 +193,10 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 
 	if timeline {
 		t.print(2, title+dotCSV, false)
+		t.parse(album, title)
+	} else {
+		t.parse(album, fileTitle(resName))
 	}
-	t.parse(album, title)
 	if timeline && argsTags {
 		tags := newTags(etc...)
 		delete(tags, "==")
@@ -185,7 +221,7 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 			att.parent = fileCSV
 			sources.Store(file, att)
 
-			if updateTags || created[file] {
+			if (updateTags || created[file]) && !(rawAC3 && i == 0) {
 				info, _ := os.Stat(file)
 				t.write(file)
 				if !created[file] && info != nil {
@@ -200,7 +236,7 @@ func (t *Tags) timeLine(album, in, title, a, fileCSV string, updateTags bool, pr
 				}
 			}
 
-			att.tags = readTags(file)
+			att.readTags(file)
 			sources.Store(file, att)
 
 		}

@@ -398,7 +398,10 @@ func showDroplet(title string) {
 	runtime.LockOSThread() // Важно для однопоточного GUI Windows
 
 	// Создаем и запускаем окно
-	NewDragDropWindow(title).wnd.RunAsMain()
+	window := NewDragDropWindow(title)
+	window.wnd.RunAsMain()
+	// Windigo stores the Go window pointer in Win32 window data as a uintptr.
+	runtime.KeepAlive(window)
 }
 
 type DragDropWindow struct {

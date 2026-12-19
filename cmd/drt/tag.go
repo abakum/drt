@@ -89,6 +89,9 @@ func CanRead(absPath string) bool {
 
 // Читаем из файла file.
 func readTags(file string) (tags Tags) {
+	if rawAudioTagsUnsupported(file) {
+		return newTags()
+	}
 
 	tags, err := taglib.ReadTags(file)
 
@@ -101,6 +104,19 @@ func readTags(file string) (tags Tags) {
 	tags.normalizeMP3Lists(file)
 	tags.fixVal()
 	return
+}
+
+func rawAudioTagsUnsupported(file string) bool {
+	return Ext(file) == ".ac3" || Ext(file) == ".eac3"
+}
+
+func (att *ATT) readTags(file string) {
+	att.tags = readTags(file)
+	for key := range att.cleared {
+		if _, exists := att.tags[key]; !exists {
+			att.tags[key] = nil
+		}
+	}
 }
 
 func (tags Tags) normalizeMP3Lists(file string) {
@@ -130,6 +146,11 @@ func (tags Tags) normalizeMP3Lists(file string) {
 func (t *Tags) add(title string, tags Tags) {
 	tags.fixKey()
 	tags.fixVal()
+	for key, vals := range *t {
+		if len(vals) == 0 {
+			delete(tags, key)
+		}
+	}
 	tags.print(4, title, true)
 	for k, vals := range *t {
 		if v, ok := tags[k]; ok && len(v) == 0 {
@@ -594,23 +615,14 @@ func (t *Tags) tSub(title string) {
 }
 
 func parseVal(input, dL, dR string) (val, next string) {
-	start := strings.Index(input, dL)
-	if start == -1 {
+	_, rest, ok := strings.Cut(input, dL)
+	if !ok {
 		return
 	}
-	end := -1
-	if len(input) > start+1 {
-		end = start + 1 + strings.Index(input[start+1:], dR)
-	}
-
-	if end == -1 || end < start {
+	val, next, ok = strings.Cut(rest, dR)
+	if !ok {
+		val = ""
 		return
-	}
-
-	l := len(dL)
-	val = input[start+l : end]
-	if len(input) > end+l {
-		next = input[end+l:]
 	}
 	return
 }
@@ -840,8 +852,7 @@ func (t *Tags) setVals(key string, vals ...string) {
 	t.fixVal()
 }
 
-// album/album tracknumber composer title часть 1
-// album/album tracknumber Имя_Фамилия title части 1 Медленно_и_печально
+// album/album tracknumber [composer -] title
 func (t *Tags) parse(album, file string) {
 	tags := newTags()
 	t.kvv(taglib.Album, &album, &tags)
@@ -869,38 +880,34 @@ func (t *Tags) parse(album, file string) {
 	title := strings.TrimPrefix(file, album)
 	title = strings.TrimSpace(title)
 
-	//01 Моцарт Соната для фортепиано 9 pе мажор
 	Fields := strings.Fields(title)
 	if len(Fields) > 0 {
 		tracknumber := Fields[0]
 		if _, err := strconv.Atoi(tracknumber); err == nil {
 			title = strings.TrimPrefix(title, tracknumber)
 			title = strings.TrimSpace(title)
-			//Моцарт Соната для фортепиано 9 pе мажор
 			if _, ok := t.vals(taglib.TrackNumber); !ok {
 				tags.setVals(taglib.TrackNumber, tracknumber)
-			}
-			Fields := strings.Fields(title)
-			if len(Fields) > 0 {
-				composer := Fields[0]
-				if composer != title {
-					title = strings.TrimPrefix(title, composer)
-					title = strings.TrimSpace(title)
-					//Соната для фортепиано 9 pе мажор
-					if _, ok := t.vals(taglib.Composer); !ok {
-						tags.setVals(taglib.Composer, strings.ReplaceAll(composer, "_", " "))
-					}
-				}
 			}
 		}
 	}
 
-	if _, ok := t.vals(taglib.InitialKey); !ok {
-		tags.tKey(title)
+	composer, classicalTitle, classical := strings.Cut(title, " - ")
+	if rest, ok := strings.CutPrefix(title, "- "); ok {
+		composer, classicalTitle, classical = "", rest, true
 	}
-	tags.tGroup(title)
-	tags.tSub(title)
-	title = tags.tMovement(title)
+	if classical {
+		title = strings.TrimSpace(classicalTitle)
+		if _, ok := t.vals(taglib.Composer); !ok && composer != "" {
+			tags.setVals(taglib.Composer, composer)
+		}
+		if _, ok := t.vals(taglib.InitialKey); !ok {
+			tags.tKey(title)
+		}
+		tags.tGroup(title)
+		tags.tSub(title)
+		title = tags.tMovement(title)
+	}
 	t.kvv(taglib.Title, &title, &tags)
 	t.add(ts, tags)
 }
