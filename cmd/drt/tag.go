@@ -252,7 +252,11 @@ func (t *Tags) fixKey() {
 // Из строк в tags.
 // В строке может быть несколько тэгов как csv.
 // Чтоб очистить tag=
-func newTags(ss ...string) (tags Tags) {
+func newTags(ss ...string) Tags {
+	return parseTags(false, ss...)
+}
+
+func parseTags(lazyQuotes bool, ss ...string) (tags Tags) {
 	tags = make(Tags)
 	old := taglib.Comment
 	for _, s := range ss {
@@ -263,7 +267,9 @@ func newTags(ss ...string) (tags Tags) {
 		}
 		// kvs := strings.Split(s, ",")
 		// "a=b,c",d=e
-		kvs, _ := csv.NewReader(strings.NewReader(s)).Read()
+		reader := csv.NewReader(strings.NewReader(s))
+		reader.LazyQuotes = lazyQuotes
+		kvs, _ := reader.Read()
 		for _, kv := range kvs {
 			if key, value, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(key), coverTag) {
 				tags[coverTag] = []string{coverPath(value)}
@@ -949,8 +955,9 @@ func (t *Tags) csv(file string, row *Row, keys ...string) {
 		}
 		switch key {
 		case "Description":
-			val = strings.ReplaceAll(val, "\n", ",")
-			fallthrough
+			if strings.Contains(val, "=") {
+				t.set("", parseTags(true, strings.ReplaceAll(val, "\n", ",")))
+			}
 		case "Keywords":
 			if !strings.Contains(val, "=") {
 				continue

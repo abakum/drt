@@ -29,10 +29,15 @@ import (
 type coverStream struct {
 	Index       int
 	Codec       string `json:"codec_name"`
+	CodecTag    string `json:"codec_tag_string"`
 	Type        string `json:"codec_type"`
 	ExtraHash   string `json:"extradata_hash"`
 	Disposition map[string]int
 	Tags        map[string]string
+}
+
+func isQuickTimeCode(stream coverStream) bool {
+	return stream.Type == "data" && stream.CodecTag == "tmcd"
 }
 
 type coverMedia struct {
@@ -313,7 +318,7 @@ func nativeCover(media coverMedia, matroska bool) (int, error) {
 	return -1, nil
 }
 
-func preservedMedia(before, after coverMedia, old, next int) bool {
+func preservedMedia(before, after coverMedia, old, next int, removedTimecodes ...coverStream) bool {
 	if !reflect.DeepEqual(before.Chapters, after.Chapters) {
 		return false
 	}
@@ -343,9 +348,16 @@ func preservedMedia(before, after coverMedia, old, next int) bool {
 	order := func(a, b coverStream) int { return a.Disposition["attached_pic"] - b.Disposition["attached_pic"] }
 	slices.SortStableFunc(a, order)
 	slices.SortStableFunc(b, order)
+	videoCount := 0
+	for _, stream := range a {
+		if stream.Type == "video" && stream.Disposition["attached_pic"] == 0 {
+			videoCount++
+		}
+	}
 	for i, stream := range a {
 		other := b[i]
 		if stream.Codec != other.Codec || stream.Type != other.Type || stream.ExtraHash != other.ExtraHash ||
+			(stream.Type == "data" && stream.CodecTag != other.CodecTag) ||
 			!reflect.DeepEqual(stream.Disposition, other.Disposition) {
 			return false
 		}
@@ -353,7 +365,14 @@ func preservedMedia(before, after coverMedia, old, next int) bool {
 			if strings.EqualFold(key, "duration") || strings.EqualFold(key, "encoder") || strings.EqualFold(key, "metadata_block_picture") {
 				continue
 			}
-			if mediaTag(other.Tags, key) != val {
+			actual := mediaTag(other.Tags, key)
+			// The MOV demuxer reports a referenced tmcd's timecode on the video stream.
+			if actual == "" && val != "" && stream.Type == "video" && stream.Disposition["attached_pic"] == 0 &&
+				videoCount == 1 && len(removedTimecodes) == 1 && strings.EqualFold(key, "timecode") &&
+				mediaTag(removedTimecodes[0].Tags, key) == val {
+				continue
+			}
+			if actual != val {
 				return false
 			}
 		}
@@ -529,13 +548,26 @@ func writeCover(file string, image coverImage, quiet ...bool) bool {
 		idx := strconv.Itoa(v)
 		args = append(args, "-map", "1:v:0", "-disposition:v:"+idx, "attached_pic", "-metadata:s:v:"+idx, "comment=Cover (front)")
 	}
-	ok := renderMediaChecked(file, true, func(tmp string) error {
+	expected := before
+	var removedTimecodes []coverStream
+	var textTags map[string][]string
+	check := func(tmp string) error {
+		if len(removedTimecodes) > 0 {
+			// The MP4 muxer does not copy all iTunes free-form tags.
+			if err := taglib.WriteTags(tmp, textTags, taglib.DiffBeforeWrite|taglib.Clear); err != nil {
+				return err
+			}
+			if got, err := taglib.ReadTags(tmp); err != nil || !reflect.DeepEqual(textTags, got) {
+				return fmt.Errorf("не подтверждена сохранность текстовых тегов")
+			}
+		}
 		after, err := coverProbe(tmp)
 		if err != nil {
 			return err
 		}
 		next, err := nativeCover(after, matroska)
-		if err != nil || (next < 0) != remove || !preservedMedia(before, after, old, next) {
+		if err != nil || (next < 0) != remove || !preservedMedia(expected, after, old, next, removedTimecodes...) ||
+			(len(removedTimecodes) > 0 && slices.ContainsFunc(after.Streams, isQuickTimeCode)) {
 			return fmt.Errorf("не подтверждена нативная обложка или сохранность потоков, тегов и глав")
 		}
 		if !remove {
@@ -549,11 +581,56 @@ func writeCover(file string, image coverImage, quiet ...bool) bool {
 			return fmt.Errorf("исходный файл изменился во время записи обложки")
 		}
 		return nil
-	}, append(args, options...)...)
+	}
+	var diagnostics bytes.Buffer
+	var capture *bytes.Buffer
+	if muxer == "mp4" && slices.ContainsFunc(before.Streams, isQuickTimeCode) {
+		capture = &diagnostics
+	}
+	ok := renderMediaChecked(file, true, check, capture, slices.Concat(args, options)...)
+	if !ok && capture != nil && timecodeMuxError(diagnostics.String(), before.Streams, old) {
+		textTags, err = taglib.ReadTags(file)
+		if err != nil {
+			log.Println("Cover: не удалось прочитать текстовые теги", file, err)
+			return false
+		}
+		expected.Streams = nil
+		for _, stream := range before.Streams {
+			if isQuickTimeCode(stream) {
+				removedTimecodes = append(removedTimecodes, stream)
+				args = append(args, "-map", "-0:"+strconv.Itoa(stream.Index))
+			} else {
+				expected.Streams = append(expected.Streams, stream)
+			}
+		}
+		ok = renderMediaChecked(file, true, check, nil, slices.Concat(args, options, []string{"-write_tmcd", "0"})...)
+		if ok {
+			log.Println("Cover: удалена дорожка QuickTime Time Code", file)
+		}
+	}
 	if ok && !remove && len(quiet) == 0 {
 		fmt.Println(coverTag + "=" + pic)
 	}
 	return ok
+}
+
+func timecodeMuxError(diagnostics string, streams []coverStream, oldCover int) bool {
+	index := 0
+	for _, stream := range streams {
+		if stream.Index == oldCover {
+			continue
+		}
+		if isQuickTimeCode(stream) {
+			for _, line := range strings.Split(diagnostics, "\n") {
+				_, suffix, found := strings.Cut(line, "Could not find tag for codec ")
+				if found && strings.Contains(suffix, fmt.Sprintf(" in stream #%d,", index)) {
+					return true
+				}
+			}
+		}
+		index++
+	}
+	return false
 }
 
 func writeMP3Cover(file string, original os.FileInfo, cover []byte) error {

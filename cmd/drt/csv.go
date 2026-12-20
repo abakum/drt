@@ -1,11 +1,23 @@
 package main
 
 import (
+	"encoding/csv"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
+
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
+
+func resolveCSVReader(input io.Reader) *csv.Reader {
+	reader := csv.NewReader(transform.NewReader(input, unicode.BOMOverride(unicode.UTF8.NewDecoder())))
+	// Resolve can emit literal quotes inside quoted multiline fields.
+	reader.LazyQuotes = true
+	return reader
+}
 
 type ATT struct {
 	album   string

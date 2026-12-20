@@ -73,12 +73,19 @@ func run(ctx context.Context, writer io.Writer, bin, root string, args ...string
 	return runFF(ctx, writer, bin, root, false, args...)
 }
 
-func runFF(ctx context.Context, writer io.Writer, bin, root string, errorsOnly bool, args ...string) (rc uint32, err error) {
+func runFF(ctx context.Context, writer io.Writer, bin, root string, errorsOnly bool, args ...string) (uint32, error) {
+	return runFFWithDiagnostics(ctx, writer, bin, root, errorsOnly, nil, args...)
+}
+
+func runFFWithDiagnostics(ctx context.Context, writer io.Writer, bin, root string, errorsOnly bool, capture io.Writer, args ...string) (rc uint32, err error) {
 	usingWASM := true
 	var diagnostics bytes.Buffer
 	var stderr io.Writer = os.Stderr
 	if errorsOnly {
 		stderr = &diagnostics
+	}
+	if capture != nil {
+		stderr = io.MultiWriter(stderr, capture)
 	}
 	qArgs := []string{bin}
 	if errorsOnly {
@@ -249,10 +256,10 @@ func probe(dir, base string, video bool) (audio string, lines []string, audioOnl
 }
 
 func renderMedia(file string, replace bool, args ...string) bool {
-	return renderMediaChecked(file, replace, nil, args...)
+	return renderMediaChecked(file, replace, nil, nil, args...)
 }
 
-func renderMediaChecked(file string, replace bool, check func(string) error, args ...string) bool {
+func renderMediaChecked(file string, replace bool, check func(string) error, failedOutput *bytes.Buffer, args ...string) bool {
 	dir := filepath.Dir(file)
 	tmp, err := os.CreateTemp(dir, ".drt-media-*"+Ext(file))
 	if err != nil {
@@ -265,7 +272,14 @@ func renderMediaChecked(file string, replace bool, check func(string) error, arg
 		return false
 	}
 	args = append([]string{"-hide_banner", "-v", "error", "-nostdin", "-y"}, args...)
-	rc, err := run(ctx, os.Stdout, ffmpeg, dir, append(args, filepath.Base(tmp.Name()))...)
+	var capture io.Writer
+	if failedOutput != nil {
+		capture = failedOutput
+	}
+	rc, err := runFFWithDiagnostics(ctx, os.Stdout, ffmpeg, dir, false, capture, append(args, filepath.Base(tmp.Name()))...)
+	if failedOutput != nil && rc == 0 {
+		failedOutput.Reset()
+	}
 	if err == nil && rc == 0 {
 		var f *os.File
 		f, err = open(tmp.Name())

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -365,6 +366,130 @@ func TestCoverPreservesMatroska(t *testing.T) {
 	idx, err := nativeCover(after, true)
 	if err != nil || idx < 0 || !preservedMedia(before, after, -1, idx) || len(after.Chapters) != 1 || len(after.Streams) != 4 {
 		t.Fatalf("lost streams or chapters: %+v", after)
+	}
+}
+
+func TestTimecodeMuxError(t *testing.T) {
+	streams := []coverStream{{Index: 0, Type: "video"}, {Index: 1, Type: "video"},
+		{Index: 2, Type: "data", CodecTag: "tmcd"}, {Index: 3, Type: "data", CodecTag: "other"}}
+	const prefix = "[mp4] Could not find tag for codec none in stream #"
+	if !timecodeMuxError(prefix+"1, codec not currently supported in container", streams, 1) ||
+		timecodeMuxError(prefix+"2, codec not currently supported in container", streams, 1) ||
+		timecodeMuxError("Could not write header: Permission denied", streams, 1) {
+		t.Fatal("only a mux error identifying the mapped tmcd stream permits retry")
+	}
+}
+
+func TestCoverMP4TimecodeRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell shim for FFmpeg diagnostics")
+	}
+	ff := ffCoverFixture(t)
+	dir := t.TempDir()
+	source, pic := filepath.Join(dir, "source.mp4"), filepath.Join(dir, "cover.png")
+	if output, err := exec.Command(ff, "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=30:d=0.2",
+		"-f", "lavfi", "-i", "sine=d=0.2", "-c:v", "mpeg4", "-c:a", "aac", "-timecode", "00:00:16:16",
+		"-metadata", "title=Timecode test", "-metadata:s:v:0", "handler_name=TimeCodeHandler", source).CombinedOutput(); err != nil {
+		t.Fatalf("MP4 fixture: %v: %s", err, output)
+	}
+	if err := taglib.WriteTags(source, map[string][]string{"INVOLVEDPEOPLE": {"First", "Second"}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	before, err := coverProbe(source)
+	if err != nil || len(before.Streams) != 3 || !isQuickTimeCode(before.Streams[2]) {
+		t.Fatalf("expected a tmcd track, got %+v: %v", before, err)
+	}
+	coverFixture(t, pic, 1)
+	image := readCoverImage(pic, true)
+	if err := os.WriteFile(pic, image.png, 0644); err != nil {
+		t.Fatal(err)
+	}
+	shim := `#!/bin/sh
+case " $* " in
+  *" -map -0:2 "*)
+    case "$DRT_TEST_RETRY" in
+      fail) exit 1 ;;
+      invalid) for last do :; done; cp "$DRT_TEST_SOURCE" "$last"; exit $? ;;
+      validation|preserve) exit 99 ;;
+    esac
+    ;;
+  *" -map 0 "*)
+    if [ "$DRT_TEST_RETRY" = preserve ]; then
+      for last do :; done; cp "$DRT_TEST_PRESERVED" "$last"; exit $?
+    fi
+    if [ "$DRT_TEST_RETRY" = validation ]; then
+      for last do :; done; cp "$DRT_TEST_SOURCE" "$last"; exit $?
+    fi
+    echo '[mp4] Could not find tag for codec none in stream #2, codec not currently supported in container' >&2
+    exit 1 ;;
+esac
+exec "$DRT_TEST_FFMPEG" "$@"
+`
+	preserved := filepath.Join(dir, "preserved.mp4")
+	if output, err := exec.Command(ff, "-v", "error", "-i", source, "-i", pic, "-map", "0:v:0", "-map", "0:a:0",
+		"-map", "1:v:0", "-c", "copy", "-disposition:v:1", "attached_pic", preserved).CombinedOutput(); err != nil {
+		t.Fatalf("MP4 fixture with cover and tmcd: %v: %s", err, output)
+	}
+	textTags, err := taglib.ReadTags(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := taglib.WriteTags(preserved, textTags, 0); err != nil {
+		t.Fatal(err)
+	}
+	withCover, err := coverProbe(preserved)
+	idx, _ := nativeCover(withCover, false)
+	if err != nil || idx < 0 || !preservedMedia(before, withCover, -1, idx) {
+		t.Fatalf("invalid preservation fixture: before tags %v; after tags %v: %v", before.Format.Tags, withCover.Format.Tags, err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, ffmpeg), []byte(shim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRT_TEST_FFMPEG", ff)
+	t.Setenv("DRT_TEST_SOURCE", source)
+	t.Setenv("DRT_TEST_PRESERVED", preserved)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"fail", "invalid", "validation", "success", "preserve"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("DRT_TEST_RETRY", mode)
+			file := filepath.Join(t.TempDir(), "target.mp4")
+			if err := os.WriteFile(file, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			wantSuccess := mode == "success" || mode == "preserve"
+			if got := writeCover(file, image); got != wantSuccess {
+				t.Fatalf("writeCover = %t", got)
+			}
+			if !wantSuccess {
+				if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("original changed: %v", err)
+				}
+				return
+			}
+			after, err := coverProbe(file)
+			cover, coverErr := nativeCover(after, false)
+			if err != nil || coverErr != nil || cover < 0 || slices.ContainsFunc(after.Streams, isQuickTimeCode) != (mode == "preserve") ||
+				(mode == "success" && !slices.Equal(readTags(file)["INVOLVEDPEOPLE"], []string{"First", "Second"})) {
+				t.Fatalf("unexpected output: %+v, %v, %v", after, err, coverErr)
+			}
+			packets := func(path string) []byte {
+				t.Helper()
+				out, err := exec.Command(ff, "-v", "error", "-i", path, "-map", "0:v:0", "-map", "0:a:0",
+					"-c", "copy", "-f", "framehash", "-").CombinedOutput()
+				if err != nil {
+					t.Fatalf("packet hashes: %v: %s", err, out)
+				}
+				return out
+			}
+			if !bytes.Equal(packets(source), packets(file)) {
+				t.Fatal("audio or video packets changed")
+			}
+		})
 	}
 }
 
